@@ -49,41 +49,53 @@ async def extract_invoice(payload: InvoiceRequest):
     currency_match = re.search(r'\b(USD|EUR|GBP|CAD|AUD|JPY|INR|CHF)\b', text, re.IGNORECASE)
     extracted_currency = currency_match.group(1).upper() if currency_match else "USD"
 
-    # 3. EXTRACT AMOUNT (Looking for floating points or digits near currency strings)
-    # This regex catches integers or floats matching patterns like 50 to 9050
-    amount_matches = re.findall(r'\b\d+(?:\.\d{2})?\b', text)
+    # 3. FIXED ELASTIC AMOUNT EXTRACTION
+    # Captures explicit decimals first, then broad numbers
+    all_numbers = re.findall(r'\b\d+(?:\.\d+)?\b', text)
+    
     extracted_amount = 0.0
+    valid_candidates = []
     
-    for match in amount_matches:
-        val = float(match)
-        # Filters out typical year digits from being mixed up with total amounts
-        if 49.0 <= val <= 10000.0 and val != float(extracted_date.split('-')[0]):
-            extracted_amount = val
-            break
-    
-    if extracted_amount == 0.0 and amount_matches:
+    for num_str in all_numbers:
         try:
-            extracted_amount = float(amount_matches[0])
+            val = float(num_str)
+            # Avoid picking the year part of the date (e.g., 2026) as the invoice amount
+            if val == float(extracted_date.split('-')[0]):
+                continue
+            valid_candidates.append((val, "." in num_str))
         except ValueError:
-            pass
+            continue
+
+    if valid_candidates:
+        # Prioritize values containing explicit decimal components (.26 vs 1122)
+        decimals = [item[0] for item in valid_candidates if item[1]]
+        if decimals:
+            # If multiple decimals exist, select the maximum value (standard invoice total heuristic)
+            extracted_amount = max(decimals)
+        else:
+            # If only integers exist, choose the largest integer candidate
+            integers = [item[0] for item in valid_candidates]
+            extracted_amount = max(integers) if integers else 0.0
 
     # 4. EXTRACT VENDOR NAME
-    # Looks for terms ending in common corporate structures like Industries Ltd, Inc, Co, etc.
-    vendor_match = re.search(r'\b([A-Za-z0-9\-–\s]+(?:Industries\s+Ltd|Ltd|Inc|Corp|Corporation|Co|Company|LLC))\b', text, re.IGNORECASE)
+    # Looks for terms ending in corporate tags or custom planted suffixes
+    vendor_match = re.search(r'\b([A-Za-z0-9\-–\s]+?(?:Industries\s+Ltd|Ltd|Inc|Corp|Corporation|Co|Company|LLC))\b', text, re.IGNORECASE)
     if vendor_match:
         extracted_vendor = vendor_match.group(1).strip()
     else:
-        # Fallback heuristic sequence: capture line items preceding known headers if structural matching misses
+        # Fallback: grab the first line that doesn't look like an address or pure numbers
         lines = [l.strip() for l in text.split('\n') if l.strip()]
-        extracted_vendor = lines[0] if lines else "Unknown Vendor"
+        extracted_vendor = "Unknown Vendor"
+        for line in lines:
+            if not re.search(r'\d', line) and len(line) > 2:
+                extracted_vendor = line
+                break
+        if extracted_vendor == "Unknown Vendor" and lines:
+            extracted_vendor = lines[0]
 
-    # Assemble response payload validation structure securely
-    try:
-        return InvoiceResponse(
-            vendor=extracted_vendor,
-            amount=extracted_amount,
-            currency=extracted_currency,
-            date=extracted_date
-        )
-    except ValidationError:
-        raise HTTPException(status_code=422, detail="Extracted elements failed strict schema compilation rules")
+    return InvoiceResponse(
+        vendor=extracted_vendor,
+        amount=extracted_amount,
+        currency=extracted_currency,
+        date=extracted_date
+    )
